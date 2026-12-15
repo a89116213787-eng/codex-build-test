@@ -32,16 +32,19 @@ jobs:
         uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582
         with:
           targets: x86_64-unknown-linux-musl
+      - name: Normalize and verify the approved lockfile diff
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > /dev/null
+          git diff -- Cargo.lock > "$RUNNER_TEMP/cargo-lock.diff"
+          echo 'bda27b30c5e77ccd52f01173fcf3c6d26a2d04679fa6e6c356cf99c743450db7  '"$RUNNER_TEMP/cargo-lock.diff" | sha256sum -c -
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.14.0
           use-cache: false
-      - name: Install Linux build tools
-        env:
-          TARGET: x86_64-unknown-linux-musl
-          CODEX_MUSL_RELEASE_LINK_FLAGS: '1'
-        run: bash .github/scripts/install-musl-build-tools.sh
       - name: Configure V8 for host tests
         uses: ./.github/actions/setup-rusty-v8
         with:
@@ -51,6 +54,11 @@ jobs:
         run: |
           cargo test --locked -p codex-file-search --lib
           cargo test --locked -p codex-app-server --lib
+      - name: Install Linux build tools
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          CODEX_MUSL_RELEASE_LINK_FLAGS: '1'
+        run: bash .github/scripts/install-musl-build-tools.sh
       - name: Configure V8 for musl
         uses: ./.github/actions/setup-rusty-v8
         with:
