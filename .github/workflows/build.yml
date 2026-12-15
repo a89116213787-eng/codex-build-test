@@ -70,8 +70,11 @@ jobs:
         working-directory: codex-rs
         env:
           AWS_LC_SYS_NO_JITTER_ENTROPY: '1'
+          CARGO_BUILD_JOBS: '1'
         run: |
           set -euo pipefail
+          free -h
+          df -h .
           cargo build --locked --target x86_64-unknown-linux-musl --release --bin bwrap
           strip --strip-debug --strip-unneeded target/x86_64-unknown-linux-musl/release/bwrap
           export CODEX_BWRAP_SHA256="$(sha256sum target/x86_64-unknown-linux-musl/release/bwrap | cut -d ' ' -f 1)"
