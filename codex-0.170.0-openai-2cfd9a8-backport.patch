@@ -1,0 +1,316 @@
+diff --git a/codex-rs/app-server/src/fuzzy_file_search.rs b/codex-rs/app-server/src/fuzzy_file_search.rs
+index 151349994766..9c6404b048e2 100644
+--- a/codex-rs/app-server/src/fuzzy_file_search.rs
++++ b/codex-rs/app-server/src/fuzzy_file_search.rs
+@@ -11,6 +11,7 @@ use codex_app_server_protocol::FuzzyFileSearchSessionCompletedNotification;
+ use codex_app_server_protocol::FuzzyFileSearchSessionUpdatedNotification;
+ use codex_app_server_protocol::ServerNotification;
+ use codex_file_search as file_search;
++use tokio_util::sync::CancellationToken;
+ use tracing::warn;
+ 
+ use crate::outgoing_message::OutgoingMessageSender;
+@@ -22,6 +23,7 @@ pub(crate) async fn run_fuzzy_file_search(
+     query: String,
+     roots: Vec<String>,
+     cancellation_flag: Arc<AtomicBool>,
++    disconnect: &CancellationToken,
+ ) -> Vec<FuzzyFileSearchResult> {
+     if roots.is_empty() {
+         return Vec::new();
+@@ -38,7 +40,7 @@ pub(crate) async fn run_fuzzy_file_search(
+     let threads = NonZero::new(threads.max(1)).expect("threads should be non-zero");
+     let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+ 
+-    let mut files = match tokio::task::spawn_blocking(move || {
++    let result = run_search_worker(disconnect, cancellation_flag, move |flag| {
+         file_search::run(
+             query.as_str(),
+             search_dirs,
+@@ -48,13 +50,13 @@ pub(crate) async fn run_fuzzy_file_search(
+                 compute_indices: true,
+                 ..Default::default()
+             },
+-            Some(cancellation_flag),
++            Some(flag),
+         )
++        .map(|result| result.matches)
+     })
+-    .await
+-    {
+-        Ok(Ok(res)) => res
+-            .matches
++    .await;
++    let mut files = match result {
++        Ok(matches) => matches
+             .into_iter()
+             .map(|m| {
+                 let file_name = m.path.file_name().unwrap_or_default();
+@@ -71,12 +73,8 @@ pub(crate) async fn run_fuzzy_file_search(
+                 }
+             })
+             .collect::<Vec<_>>(),
+-        Ok(Err(err)) => {
+-            warn!("fuzzy-file-search failed: {err}");
+-            Vec::new()
+-        }
+         Err(err) => {
+-            warn!("fuzzy-file-search join failed: {err}");
++            warn!("fuzzy-file-search failed: {err}");
+             Vec::new()
+         }
+     };
+@@ -90,6 +88,34 @@ pub(crate) async fn run_fuzzy_file_search(
+     files
+ }
+ 
++async fn run_search_worker(
++    disconnect: &CancellationToken,
++    cancel: Arc<AtomicBool>,
++    search: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<Vec<file_search::FileMatch>> + Send + 'static,
++) -> anyhow::Result<Vec<file_search::FileMatch>> {
++    let worker = async {
++        let cancel = cancel.clone();
++        let disconnect = disconnect.clone();
++        tokio::task::spawn_blocking(move || {
++            // This task can leave the queue before the disconnect branch sets the flag.
++            if cancel.load(Ordering::Relaxed) || disconnect.is_cancelled() {
++                return Ok(Vec::new());
++            }
++            search(cancel)
++        })
++        .await?
++    };
++    tokio::select! {
++        biased;
++        () = disconnect.cancelled() => {
++            // Dropping the join handle alone leaves the blocking walk running.
++            cancel.store(true, Ordering::Relaxed);
++            Ok(Vec::new())
++        }
++        result = worker => result,
++    }
++}
++
+ pub(crate) struct FuzzyFileSearchSession {
+     session: file_search::FileSearchSession,
+     shared: Arc<SessionShared>,
+@@ -254,3 +280,7 @@ fn collect_files(snapshot: &file_search::FileSearchSnapshot) -> Vec<FuzzyFileSea
+     >(|f| f.score, |f| f.path.as_str()));
+     files
+ }
++
++#[cfg(test)]
++#[path = "fuzzy_file_search_tests.rs"]
++mod tests;
+diff --git a/codex-rs/app-server/src/fuzzy_file_search_tests.rs b/codex-rs/app-server/src/fuzzy_file_search_tests.rs
+new file mode 100644
+index 000000000000..735afc484d5b
+--- /dev/null
++++ b/codex-rs/app-server/src/fuzzy_file_search_tests.rs
+@@ -0,0 +1,55 @@
++#![cfg(test)]
++
++//! Disconnect must reach the blocking worker even when nobody awaits its result.
++
++use super::run_search_worker;
++use std::pin::pin;
++use std::sync::atomic::Ordering;
++use tokio::sync::oneshot;
++use tokio_util::sync::CancellationToken;
++
++#[test]
++fn disconnect_signals_active_search_and_skips_queued_search() -> anyhow::Result<()> {
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .max_blocking_threads(/*val*/ 1)
++        .build()?;
++    runtime.block_on(async {
++        let disconnect = CancellationToken::new();
++        let (started, running) = oneshot::channel();
++        let (release, blocked) = oneshot::channel();
++        let (observed, cancelled) = oneshot::channel();
++        let mut active = pin!(run_search_worker(
++            &disconnect,
++            Default::default(),
++            move |flag| {
++                let _ = started.send(());
++                blocked.blocking_recv()?;
++                let _ = observed.send(flag.load(Ordering::Relaxed));
++                Ok(Vec::new())
++            }
++        ));
++        assert!(futures::poll!(&mut active).is_pending());
++        running.await?;
++
++        // The active search holds the only worker until both requests disconnect.
++        let (started, queued_started) = oneshot::channel();
++        let mut queued = pin!(run_search_worker(
++            &disconnect,
++            Default::default(),
++            move |_| {
++                let _ = started.send(());
++                Ok(Vec::new())
++            }
++        ));
++        assert!(futures::poll!(&mut queued).is_pending());
++        disconnect.cancel();
++        assert!(futures::poll!(&mut active).is_ready());
++        // Let the queued worker run before its handler can copy the disconnect
++        // signal to the search's cancellation flag.
++        let _ = release.send(());
++        assert!(cancelled.await?);
++        assert!(queued_started.await.is_err());
++        assert!(futures::poll!(&mut queued).is_ready());
++        Ok(())
++    })
++}
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+index 0aece23befd5..533d17136e90 100644
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -1213,6 +1213,7 @@ pub async fn run_main_with_transport_options(
+                                 let Some(connection_state) = connections.remove(&connection_id) else {
+                                     continue;
+                                 };
++                                connection_state.session.disconnect.cancel();
+                                 let stdio_closed = connection_state.origin == ConnectionOrigin::Stdio;
+                                 connection_state.session.rpc_gate.close().await;
+                                 let outbound_closed = outbound_control_tx
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+index 889630205fd7..2b29f60c40eb 100644
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -192,7 +192,7 @@ pub(crate) struct MessageProcessor {
+ 
+ #[derive(Debug)]
+ pub(crate) struct ConnectionSessionState {
+-    disconnect: CancellationToken,
++    pub(crate) disconnect: CancellationToken,
+     pub(crate) rpc_gate: Arc<ConnectionRpcGate>,
+     pub(crate) origin: crate::transport::ConnectionOrigin,
+     pub(crate) mcp_event_streams: McpEventStreams,
+@@ -2118,7 +2118,7 @@ impl MessageProcessor {
+             }
+             ClientRequest::FuzzyFileSearch { params, .. } => self
+                 .search_processor
+-                .fuzzy_file_search(params)
++                .fuzzy_file_search(params, &session.disconnect)
+                 .await
+                 .map(|response| Some(response.into())),
+             ClientRequest::FuzzyFileSearchSessionStart { params, .. } => self
+diff --git a/codex-rs/app-server/src/request_processors/search.rs b/codex-rs/app-server/src/request_processors/search.rs
+index d683c6f10a87..e2628be6bdff 100644
+--- a/codex-rs/app-server/src/request_processors/search.rs
++++ b/codex-rs/app-server/src/request_processors/search.rs
+@@ -19,6 +19,7 @@ use codex_app_server_protocol::FuzzyFileSearchSessionUpdateParams;
+ use codex_app_server_protocol::FuzzyFileSearchSessionUpdateResponse;
+ use codex_app_server_protocol::JSONRPCErrorError;
+ use tokio::sync::Mutex;
++use tokio_util::sync::CancellationToken;
+ 
+ #[derive(Clone)]
+ pub(crate) struct SearchRequestProcessor {
+@@ -39,6 +40,7 @@ impl SearchRequestProcessor {
+     pub(crate) async fn fuzzy_file_search(
+         &self,
+         params: FuzzyFileSearchParams,
++        disconnect: &CancellationToken,
+     ) -> Result<FuzzyFileSearchResponse, JSONRPCErrorError> {
+         let FuzzyFileSearchParams {
+             query,
+@@ -63,7 +65,7 @@ impl SearchRequestProcessor {
+ 
+         let results = match query.as_str() {
+             "" => vec![],
+-            _ => run_fuzzy_file_search(query, roots, cancel_flag.clone()).await,
++            _ => run_fuzzy_file_search(query, roots, cancel_flag.clone(), disconnect).await,
+         };
+ 
+         if let Some(token) = cancellation_token {
+diff --git a/codex-rs/file-search/src/lib.rs b/codex-rs/file-search/src/lib.rs
+index daf5d94427a5..8c39c5e7cae2 100644
+--- a/codex-rs/file-search/src/lib.rs
++++ b/codex-rs/file-search/src/lib.rs
+@@ -483,14 +483,18 @@ fn walker_worker(
+     let walker = walk_builder.build_parallel();
+ 
+     walker.run(|| {
+-        const CHECK_INTERVAL: usize = 1024;
+-        let mut n = 0;
+         let seen_paths = &seen_paths;
+         let injector = injector.clone();
+         let cancelled = inner.cancelled.clone();
+         let shutdown = inner.shutdown.clone();
+ 
+         Box::new(move |entry| {
++            // Check every visit. A directory can contain thousands of ignored
++            // files that never reach this callback.
++            if cancelled.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
++                return ignore::WalkState::Quit;
++            }
++
+             let entry = match entry {
+                 Ok(entry) => entry,
+                 Err(_) => return ignore::WalkState::Continue,
+@@ -526,13 +530,6 @@ fn walker_worker(
+                     cols[0] = column;
+                 });
+             }
+-            n += 1;
+-            if n >= CHECK_INTERVAL {
+-                if cancelled.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
+-                    return ignore::WalkState::Quit;
+-                }
+-                n = 0;
+-            }
+             ignore::WalkState::Continue
+         })
+     });
+diff --git a/codex-rs/file-search/src/lib_tests.rs b/codex-rs/file-search/src/lib_tests.rs
+index b3792bed6fb8..e1c14b267d06 100644
+--- a/codex-rs/file-search/src/lib_tests.rs
++++ b/codex-rs/file-search/src/lib_tests.rs
+@@ -546,6 +546,43 @@ fn run_classifies_followed_directory_symlink_as_directory() {
+     }));
+ }
+ 
++/// Ignored files can make an expensive walk produce very few visitor callbacks.
++#[test]
++fn cancellation_stops_an_active_walk_with_ignored_files() {
++    let dir = tempfile::tempdir().unwrap();
++    fs::create_dir(dir.path().join(".git")).unwrap();
++    fs::write(dir.path().join(".gitignore"), "*.tmp\n").unwrap();
++    for name in ["a", "b", "c"] {
++        let child = dir.path().join(name);
++        fs::create_dir(&child).unwrap();
++        fs::write(child.join("ignored.tmp"), "").unwrap();
++    }
++    let cancelled = Arc::new(AtomicBool::new(false));
++    let inner = Arc::new(SessionInner {
++        search_directories: vec![dir.path().to_path_buf()],
++        limit: 50,
++        threads: 1,
++        compute_indices: false,
++        respect_gitignore: true,
++        cancelled: cancelled.clone(),
++        shutdown: Arc::new(AtomicBool::new(false)),
++        reporter: Arc::new(RecordingReporter::default()),
++        work_tx: unbounded().0,
++    });
++    // The injector calls notify when it adds an entry, so cancellation cannot
++    // race ahead of the walk or arrive after it has already finished.
++    let nucleo = Nucleo::new(
++        Config::DEFAULT.match_paths(),
++        Arc::new(move || cancelled.store(true, Ordering::Relaxed)),
++        /*num_threads*/ Some(1),
++        /*columns*/ 1,
++    );
++    let injector = nucleo.injector();
++    walker_worker(inner, /*override_matcher*/ None, injector.clone());
++    // With one walker, cancellation on the root should prevent further indexing.
++    assert_eq!(injector.injected_items(), 1);
++}
++
+ #[test]
+ fn cancel_exits_run() {
+     let dir = create_temp_tree(/*file_count*/ 200);
