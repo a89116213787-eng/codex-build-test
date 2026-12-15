@@ -55,6 +55,7 @@ jobs:
           RUST_MIN_STACK: '16777216'
         run: |
           cargo test --locked -p codex-file-search --lib
+          cargo build --locked -p codex-rmcp-client --bin test_stdio_server
           cargo test --locked -p codex-app-server --lib
       - name: Install Linux build tools
         env:
