@@ -51,6 +51,8 @@ jobs:
           target: x86_64-unknown-linux-gnu
       - name: Test file-search and app-server libraries
         working-directory: codex-rs
+        env:
+          RUST_MIN_STACK: '16777216'
         run: |
           cargo test --locked -p codex-file-search --lib
           cargo test --locked -p codex-app-server --lib
