@@ -1,10 +1,68 @@
-name: Codex 0.170.0 backport test
+name: Codex 0.170.0 backport test and release
 on:
   workflow_dispatch:
+    inputs:
+      stage:
+        description: Independent stage to run
+        required: true
+        type: choice
+        options:
+          - tests
+          - release
 permissions:
   contents: read
 jobs:
-  test-and-build:
+  tests:
+    if: inputs.stage == 'tests'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out official source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: openai/codex
+          ref: 29eb79e9866b3262a777fdf8195c1b9e63684c91
+          persist-credentials: false
+      - name: Check out build controls
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: .build-control
+          persist-credentials: false
+      - name: Verify and apply patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 29eb79e9866b3262a777fdf8195c1b9e63684c91
+          echo '6272a30d415a7e0aa7a3335f2c3fedd3374d033499d18a6b4a5d126bb6b6490f  .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch' | sha256sum -c -
+          git apply --check .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch
+          git apply .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch
+          git diff --check
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Normalize and verify the approved lockfile diff
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > /dev/null
+          git diff -- Cargo.lock > "$RUNNER_TEMP/cargo-lock.diff"
+          echo 'bda27b30c5e77ccd52f01173fcf3c6d26a2d04679fa6e6c356cf99c743450db7  '"$RUNNER_TEMP/cargo-lock.diff" | sha256sum -c -
+      - name: Configure V8 for host tests
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Test file-search and app-server libraries
+        working-directory: codex-rs
+        env:
+          RUST_MIN_STACK: '16777216'
+        run: |
+          cargo test --locked -p codex-file-search --lib
+          cargo build --locked -p codex-rmcp-client --bin test_stdio_server
+          cargo test --locked -p codex-app-server --lib
+  release:
+    if: inputs.stage == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -45,18 +103,6 @@ jobs:
         with:
           version: 0.14.0
           use-cache: false
-      - name: Configure V8 for host tests
-        uses: ./.github/actions/setup-rusty-v8
-        with:
-          target: x86_64-unknown-linux-gnu
-      - name: Test file-search and app-server libraries
-        working-directory: codex-rs
-        env:
-          RUST_MIN_STACK: '16777216'
-        run: |
-          cargo test --locked -p codex-file-search --lib
-          cargo build --locked -p codex-rmcp-client --bin test_stdio_server
-          cargo test --locked -p codex-app-server --lib
       - name: Install Linux build tools
         env:
           TARGET: x86_64-unknown-linux-musl
@@ -73,8 +119,20 @@ jobs:
           CARGO_BUILD_JOBS: '1'
         run: |
           set -euo pipefail
-          free -h
-          df -h .
+          monitor_resources() {
+            while true; do
+              echo "=== UTC $(date -u +%FT%TZ) / elapsed ${SECONDS}s ==="
+              free -m
+              df -h .
+              for f in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events; do
+                if test -r "$f"; then echo "--- $f"; cat "$f"; fi
+              done
+              sleep 30
+            done
+          }
+          monitor_resources &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
           cargo build --locked --target x86_64-unknown-linux-musl --release --bin bwrap
           strip --strip-debug --strip-unneeded target/x86_64-unknown-linux-musl/release/bwrap
           export CODEX_BWRAP_SHA256="$(sha256sum target/x86_64-unknown-linux-musl/release/bwrap | cut -d ' ' -f 1)"
@@ -85,6 +143,7 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/bwrap ../test-artifact/bwrap
           cd ../test-artifact
           sha256sum codex bwrap > SHA256SUMS
+          cat SHA256SUMS
       - name: Upload test artifact
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
