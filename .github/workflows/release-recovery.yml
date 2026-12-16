@@ -1,0 +1,213 @@
+name: Codex serial rollout release recovery
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Verify earlier tests for the same patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/a89116213787-eng/codex-build-test/actions/runs/49799305658 > "$RUNNER_TEMP/previous-run.json"
+          gh api repos/a89116213787-eng/codex-build-test/actions/runs/49799305658/jobs > "$RUNNER_TEMP/previous-jobs.json"
+          python3 -c 'import json,sys; run=json.load(open(sys.argv[1])); jobs=json.load(open(sys.argv[2]))["jobs"]; assert run["head_sha"]=="be30c61e2dc9a6e44b7ffcc7f64782926d780195"; matches=[j for j in jobs if j["name"]=="tests" and j["conclusion"]=="success"]; assert len(matches)==1; steps=matches[0]["steps"]; assert any(s["name"]=="Reproduce thread exhaustion in isolated cgroup" and s["conclusion"]=="success" for s in steps); print("Verified successful tests and isolated pids.max=48 test for approved commit")' "$RUNNER_TEMP/previous-run.json" "$RUNNER_TEMP/previous-jobs.json"
+      - name: Check out official source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: openai/codex
+          ref: 29eb79e9866b3262a777fdf8195c1b9e63684c91
+          persist-credentials: false
+      - name: Check out build controls
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: .build-control
+          persist-credentials: false
+      - name: Verify and apply both patches
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 29eb79e9866b3262a777fdf8195c1b9e63684c91
+          echo '6272a30d415a7e0aa7a3335f2c3fedd3374d033499d18a6b4a5d126bb6b6490f  .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch' | sha256sum -c -
+          echo '7af348ae9f3b1a846bbfa07f8347c1b5f1f160db41c65ac708aadf0fbe8bedb0  .build-control/codex-0.170.0-serial-rollout-proposal.patch' | sha256sum -c -
+          git apply --check .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch
+          git apply .build-control/codex-0.170.0-openai-2cfd9a8-backport.patch
+          git apply --check .build-control/codex-0.170.0-serial-rollout-proposal.patch
+          git apply .build-control/codex-0.170.0-serial-rollout-proposal.patch
+          git diff --check
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Verify approved lockfile normalization
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > /dev/null
+          git diff -- Cargo.lock > "$RUNNER_TEMP/cargo-lock.diff"
+          echo 'bda27b30c5e77ccd52f01173fcf3c6d26a2d04679fa6e6c356cf99c743450db7  '"$RUNNER_TEMP/cargo-lock.diff" | sha256sum -c -
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.14.0
+          use-cache: false
+      - name: Install Linux build tools
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          CODEX_MUSL_RELEASE_LINK_FLAGS: '1'
+        run: bash .github/scripts/install-musl-build-tools.sh
+      - name: Configure V8 for musl
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-musl
+      - name: Build and verify stripped binary
+        working-directory: codex-rs
+        env:
+          AWS_LC_SYS_NO_JITTER_ENTROPY: '1'
+          CARGO_BUILD_JOBS: '1'
+        run: |
+          set -euo pipefail
+          monitor_resources() {
+            while true; do
+              echo "=== UTC $(date -u +%FT%TZ) / elapsed ${SECONDS}s ==="
+              free -m
+              df -h .
+              for f in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events; do
+                if test -r "$f"; then echo "--- $f"; cat "$f"; fi
+              done
+              sleep 30
+            done
+          }
+          monitor_resources &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
+          cargo build --locked --target x86_64-unknown-linux-musl --release --bin bwrap
+          strip --strip-debug --strip-unneeded target/x86_64-unknown-linux-musl/release/bwrap
+          export CODEX_BWRAP_SHA256="$(sha256sum target/x86_64-unknown-linux-musl/release/bwrap | cut -d ' ' -f 1)"
+          export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
+          cargo build --locked --target x86_64-unknown-linux-musl --release --bin codex
+          mkdir -p ../raw-artifact
+          cp target/x86_64-unknown-linux-musl/release/codex ../raw-artifact/codex-unstripped
+          cp target/x86_64-unknown-linux-musl/release/bwrap ../raw-artifact/bwrap
+          cd ../raw-artifact
+          sha256sum codex-unstripped bwrap > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Preserve unstripped binary before strip
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-0.170.0-serial-rollout-unstripped
+          path: raw-artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Strip and verify ELF integrity
+        run: |
+          set -euo pipefail
+          cd raw-artifact
+          sha256sum -c SHA256SUMS
+          cd ..
+          mkdir -p test-artifact
+          cp raw-artifact/codex-unstripped test-artifact/codex
+          cp raw-artifact/bwrap test-artifact/bwrap
+          strip --strip-debug test-artifact/codex
+          python3 - raw-artifact/codex-unstripped test-artifact/codex <<'PY'
+          import hashlib
+          import os
+          import struct
+          import sys
+
+
+          def inspect(path):
+              size = os.path.getsize(path)
+              with open(path, "rb") as file:
+                  header = file.read(64)
+                  assert header[:6] == b"\x7fELF\x02\x01", "not ELF64 little-endian"
+                  assert struct.unpack_from("<H", header, 18)[0] == 62, "not x86-64"
+                  phoff, shoff = struct.unpack_from("<QQ", header, 32)
+                  phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<HHHHH", header, 54)
+                  assert phentsize == 56 and shentsize == 64 and shstrndx < shnum
+                  assert phoff + phentsize * phnum <= size and shoff + shentsize * shnum <= size
+                  file.seek(phoff)
+                  phdrs = [struct.unpack("<IIQQQQQQ", file.read(56)) for _ in range(phnum)]
+                  file.seek(shoff)
+                  shdrs = [struct.unpack("<IIQQQQIIQQ", file.read(64)) for _ in range(shnum)]
+                  names_entry = shdrs[shstrndx]
+                  assert names_entry[4] + names_entry[5] <= size
+                  file.seek(names_entry[4])
+                  names = file.read(names_entry[5])
+                  sections = []
+                  for sh in shdrs:
+                      assert sh[0] < len(names)
+                      end = names.find(b"\0", sh[0])
+                      assert end != -1
+                      name = names[sh[0]:end].decode("utf-8")
+                      sections.append((name, sh))
+              return header, phdrs, sections
+
+
+          original, stripped = sys.argv[1:]
+          head_a, ph_a, sections_a = inspect(original)
+          head_b, ph_b, sections_b = inspect(stripped)
+          assert ph_a == ph_b, "program headers changed"
+          assert head_a[:40] == head_b[:40] and head_a[48:60] == head_b[48:60], "unexpected ELF header change"
+          assert all(not name.startswith(".debug_") for name, _ in sections_b), "debug section remains"
+          allowed = []
+          for name, sh in sections_a:
+              if name.startswith(".debug_") and sh[2] & 2:
+                  assert name == ".debug_gdb_scripts", "unexpected allocated debug section"
+                  start, length = sh[4], sh[5]
+                  assert length > 0
+                  containers = [ph for ph in ph_a if ph[0] == 1 and ph[2] <= start and start + length <= ph[2] + ph[5]]
+                  assert len(containers) == 1 and not (containers[0][1] & 1), "debug data in executable segment"
+                  with open(stripped, "rb") as file:
+                      file.seek(start)
+                      remaining = length
+                      while remaining:
+                          chunk = file.read(min(remaining, 1024 * 1024))
+                          assert chunk and not any(chunk), "removed debug bytes are not zero"
+                          remaining -= len(chunk)
+                  allowed.append((start, start + length))
+          allowed.extend([(40, 48), (60, 64)])
+          loads = [ph for ph in ph_a if ph[0] == 1]
+          assert loads and any(ph[1] & 1 for ph in loads), "missing executable PT_LOAD"
+          with open(original, "rb") as a, open(stripped, "rb") as b:
+              for ph in loads:
+                  offset, remaining = ph[2], ph[5]
+                  a.seek(offset)
+                  b.seek(offset)
+                  digest_a, digest_b = hashlib.sha256(), hashlib.sha256()
+                  while remaining:
+                      n = min(remaining, 1024 * 1024)
+                      x, y = bytearray(a.read(n)), bytearray(b.read(n))
+                      assert len(x) == n and len(y) == n, "truncated PT_LOAD"
+                      for start, end in allowed:
+                          lo, hi = max(start, offset), min(end, offset + n)
+                          if lo < hi:
+                              x[lo - offset:hi - offset] = bytes(hi - lo)
+                              y[lo - offset:hi - offset] = bytes(hi - lo)
+                      digest_a.update(x)
+                      digest_b.update(y)
+                      offset += n
+                      remaining -= n
+                  assert digest_a.digest() == digest_b.digest(), "unexpected loadable segment mismatch"
+                  print("verified PT_LOAD flags", ph[1], "SHA256", digest_a.hexdigest())
+          print("verified allowed changes: ELF section metadata and zeroed non-executable .debug_gdb_scripts")
+          PY
+          test "$(raw-artifact/codex-unstripped --version)" = "$(test-artifact/codex --version)"
+          file test-artifact/codex
+          ls -lh test-artifact/codex
+          cd test-artifact
+          sha256sum codex bwrap > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload stripped artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-0.170.0-serial-rollout-test
+          path: test-artifact/
+          if-no-files-found: error
+          retention-days: 1
