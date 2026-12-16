@@ -1,0 +1,307 @@
+diff --git a/codex-rs/file-search/src/lib.rs b/codex-rs/file-search/src/lib.rs
+--- a/codex-rs/file-search/src/lib.rs
++++ b/codex-rs/file-search/src/lib.rs
+@@ -322,6 +322,104 @@
+         matches: snapshot.matches,
+         total_match_count: snapshot.total_match_count,
+     })
++}
++
++/// Single-root, limit-one equivalent of `run` for rollout UUID fallback.
++/// Uses the same path matcher and ranking, without a matcher or walker thread pool.
++pub fn run_rollout_fallback_serial(pattern_text: &str, root: &Path) -> Option<FileMatch> {
++    let roots = [root.to_path_buf()];
++    let mut walk = WalkBuilder::new(root);
++    walk.hidden(false)
++        .follow_links(true)
++        .require_git(true)
++        .git_ignore(false)
++        .git_global(false)
++        .git_exclude(false)
++        .ignore(false)
++        .parents(false);
++
++    let pattern = nucleo::pattern::Pattern::parse(
++        pattern_text,
++        CaseMatching::Ignore,
++        Normalization::Smart,
++    );
++    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
++    let mut ranked = Vec::new();
++    for entry in walk.build().flatten() {
++        let path = entry.path();
++        if path.to_str().is_none() {
++            continue;
++        }
++        let Some((_, relative_path)) = get_file_path(path, &roots) else {
++            continue;
++        };
++        let column = Utf32String::from(relative_path);
++        let Some(score) = pattern.score(column.slice(..), &mut matcher) else {
++            continue;
++        };
++        let match_type = match entry.file_type() {
++            Some(file_type) if file_type.is_dir() => MatchType::Directory,
++            _ => MatchType::File,
++        };
++        ranked.push((score, column, PathBuf::from(relative_path), match_type));
++    }
++
++    // Nucleo orders by path score, then UTF-32 path length, then insertion order.
++    // Stable sort preserves insertion order for equal score and length.
++    ranked.sort_by(|left, right| {
++        right.0.cmp(&left.0).then_with(|| {
++            left.1.slice(..).len().cmp(&right.1.slice(..).len())
++        })
++    });
++    let name_atom = match pattern.atoms.as_slice() {
++        [atom] if atom.kind == nucleo::pattern::AtomKind::Fuzzy
++            && !atom.negative
++            && !pattern_text.contains(['/', '\\']) => Some(atom),
++        _ => None,
++    };
++    const NAME_BONUS: u32 = u16::MAX as u32 + 1;
++    let mut found_exact_folder = false;
++    let mut best: Option<FileMatch> = None;
++    for (path_score, column, path, match_type) in ranked {
++        let score = if let Some(name) = name_atom {
++            let full = column.slice(..);
++            let len = full
++                .chars()
++                .rev()
++                .take_while(|c| !std::path::is_separator(*c))
++                .count();
++            let basename = full.slice(full.len() - len..);
++            let exact_length = basename.len() == name.needle_text().len();
++            match match_type {
++                MatchType::File => name.score(basename, &mut matcher).map(|score| {
++                    let bonus = if exact_length { 3 * NAME_BONUS } else { NAME_BONUS };
++                    bonus + u32::from(score)
++                }),
++                MatchType::Directory
++                    if !found_exact_folder
++                        && exact_length
++                        && name.score(basename, &mut matcher).is_some() =>
++                {
++                    found_exact_folder = true;
++                    Some(2 * NAME_BONUS + path_score)
++                }
++                MatchType::Directory => None,
++            }
++            .unwrap_or(path_score)
++        } else {
++            path_score
++        };
++        if best.as_ref().is_none_or(|previous| score > previous.score) {
++            best = Some(FileMatch {
++                score,
++                path,
++                match_type,
++                root: roots[0].clone(),
++                indices: None,
++            });
++        }
++    }
++    best
+ }
+ 
+ /// Sort matches in-place by descending score, then ascending path.
+diff --git a/codex-rs/file-search/src/lib_tests.rs b/codex-rs/file-search/src/lib_tests.rs
+--- a/codex-rs/file-search/src/lib_tests.rs
++++ b/codex-rs/file-search/src/lib_tests.rs
+@@ -15,6 +15,118 @@
+ use std::time::Duration;
+ use std::time::Instant;
+ use tempfile::TempDir;
++
++fn parallel_rollout_fallback(query: &str, root: &Path) -> Option<FileMatch> {
++    run(
++        query,
++        vec![root.to_path_buf()],
++        FileSearchOptions {
++            limit: NonZero::new(1).unwrap(),
++            compute_indices: false,
++            respect_gitignore: false,
++            ..Default::default()
++        },
++        None,
++    )
++    .unwrap()
++    .matches
++    .into_iter()
++    .next()
++}
++
++#[test]
++fn serial_rollout_fallback_matches_parallel_for_distinct_scores() {
++    let root = tempfile::tempdir().unwrap();
++    let query = "019b0000-0000-7000-8000-000000000001";
++    fs::create_dir_all(root.path().join(".hidden")).unwrap();
++    fs::write(root.path().join(".hidden").join(format!("rollout-legacy-{query}.jsonl")), "").unwrap();
++    fs::write(root.path().join(".ignore"), "*\n").unwrap();
++    fs::write(root.path().join("irrelevant.jsonl"), "").unwrap();
++    let serial = run_rollout_fallback_serial(query, root.path()).unwrap();
++    let parallel = parallel_rollout_fallback(query, root.path()).unwrap();
++    assert_eq!(serial.path, parallel.path);
++    assert_eq!(serial.score, parallel.score);
++    assert_eq!(serial.match_type, parallel.match_type);
++    assert!(run_rollout_fallback_serial("019b0000-0000-7000-8000-000000000002", root.path()).is_none());
++}
++
++#[cfg(unix)]
++#[test]
++fn serial_rollout_fallback_follows_symlinked_directory() {
++    let root = tempfile::tempdir().unwrap();
++    let external = tempfile::tempdir().unwrap();
++    let query = "019b0000-0000-7000-8000-000000000001";
++    fs::write(external.path().join(format!("rollout-legacy-{query}.jsonl")), "").unwrap();
++    std::os::unix::fs::symlink(external.path(), root.path().join("link")).unwrap();
++    let serial = run_rollout_fallback_serial(query, root.path()).unwrap();
++    let parallel = parallel_rollout_fallback(query, root.path()).unwrap();
++    assert_eq!(serial.path, parallel.path);
++    assert_eq!(serial.score, parallel.score);
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++#[ignore = "requires an isolated cgroup with pids.max=48 and --test-threads=1"]
++fn serial_rollout_fallback_at_pid_limit() {
++    let group = fs::read_to_string("/proc/self/cgroup").unwrap();
++    let suffix = group.lines().find_map(|line| line.strip_prefix("0::")).unwrap();
++    let group_path = Path::new("/sys/fs/cgroup").join(suffix.trim_start_matches('/'));
++    assert_eq!(fs::read_to_string(group_path.join("pids.max")).unwrap().trim(), "48");
++    let read_max_events = || {
++        fs::read_to_string(group_path.join("pids.events"))
++            .unwrap()
++            .lines()
++            .find_map(|line| line.strip_prefix("max "))
++            .unwrap()
++            .parse::<u64>()
++            .unwrap()
++    };
++    let events_before = read_max_events();
++    let root = tempfile::tempdir().unwrap();
++    let query = "019b0000-0000-7000-8000-000000000001";
++    let relative = format!("rollout-legacy-{query}.jsonl");
++    fs::write(root.path().join(&relative), "").unwrap();
++    let gate = Arc::new((Mutex::new(false), Condvar::new()));
++    struct ReleaseWorkers(Arc<(Mutex<bool>, Condvar)>);
++    impl Drop for ReleaseWorkers {
++        fn drop(&mut self) {
++            let (lock, ready) = &*self.0;
++            *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
++            ready.notify_all();
++        }
++    }
++    let release_workers = ReleaseWorkers(Arc::clone(&gate));
++    let mut workers = Vec::new();
++    let error = loop {
++        let gate = Arc::clone(&gate);
++        match thread::Builder::new().spawn(move || {
++            let (lock, ready) = &*gate;
++            let mut released = lock.lock().unwrap();
++            while !*released {
++                released = ready.wait(released).unwrap();
++            }
++        }) {
++            Ok(worker) => workers.push(worker),
++            Err(error) => break error,
++        }
++        assert!(workers.len() < 48, "pids.max did not constrain the test");
++    };
++    assert_eq!(error.raw_os_error(), Some(11));
++    let events_saturated = read_max_events();
++    let serial = run_rollout_fallback_serial(query, root.path());
++    let events_after_serial = read_max_events();
++    let original_panicked = std::panic::catch_unwind(|| parallel_rollout_fallback(query, root.path())).is_err();
++    let events_after = read_max_events();
++    drop(release_workers);
++    for worker in workers {
++        worker.join().unwrap();
++    }
++    assert_eq!(serial.unwrap().path, PathBuf::from(relative));
++    assert!(original_panicked, "baseline did not reproduce Nucleo's thread creation panic");
++    assert!(events_saturated > events_before, "the process limit was not reached");
++    assert_eq!(events_after_serial, events_saturated, "serial search attempted to create a thread");
++    assert!(events_after > events_after_serial, "baseline did not hit the process limit");
++}
+ 
+ #[test]
+ fn verify_score_is_none_for_non_match() {
+diff --git a/codex-rs/rollout/src/list.rs b/codex-rs/rollout/src/list.rs
+--- a/codex-rs/rollout/src/list.rs
++++ b/codex-rs/rollout/src/list.rs
+@@ -6,7 +6,6 @@
+ use std::ffi::OsStr;
+ use std::fmt;
+ use std::io;
+-use std::num::NonZero;
+ use std::ops::ControlFlow;
+ use std::path::Path;
+ use std::path::PathBuf;
+@@ -1377,26 +1376,7 @@
+     let found = match filename_match {
+         Some(path) => Some(path),
+         None => {
+-            // This is safe because we know the values are valid.
+-            #[allow(clippy::unwrap_used)]
+-            let limit = NonZero::new(1).unwrap();
+-            let options = file_search::FileSearchOptions {
+-                limit,
+-                compute_indices: false,
+-                respect_gitignore: false,
+-                ..Default::default()
+-            };
+-
+-            let results = file_search::run(
+-                id_str,
+-                vec![root.clone()],
+-                options,
+-                /*cancel_flag*/ None,
+-            )
+-            .map_err(|e| io::Error::other(format!("file search failed: {e}")))?;
+-
+-            let found = results
+-                .matches
++            let found = file_search::run_rollout_fallback_serial(id_str, root.as_path())
+                 .into_iter()
+                 .map(|m| m.full_path())
+                 .find_map(compression::RolloutFile::from_path)
+@@ -1467,6 +1447,37 @@
+     Ok(newest.map(|(_timestamp, _id, path)| path))
+ }
+ 
++#[cfg(test)]
++mod serial_rollout_lookup_tests {
++    use super::*;
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn absent_new_thread_and_repeated_lookup_return_none() {
++        let home = tempfile::tempdir().unwrap();
++        std::fs::create_dir_all(home.path().join(SESSIONS_SUBDIR)).unwrap();
++        let id = "019b0000-0000-7000-8000-000000000001";
++        for _ in 0..10 {
++            assert_eq!(find_thread_path_by_id_str(home.path(), id, None).await.unwrap(), None);
++        }
++    }
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn repeated_lookup_preserves_canonical_and_legacy_paths() {
++        let home = tempfile::tempdir().unwrap();
++        let sessions = home.path().join(SESSIONS_SUBDIR);
++        std::fs::create_dir_all(&sessions).unwrap();
++        let id = "019b0000-0000-7000-8000-000000000001";
++        let legacy = sessions.join(format!("rollout-legacy-{id}.jsonl"));
++        std::fs::write(&legacy, "").unwrap();
++        assert_eq!(find_thread_path_by_id_str(home.path(), id, None).await.unwrap(), Some(legacy));
++        let canonical = sessions.join(format!("rollout-2026-12-16T10-30-00-{id}.jsonl"));
++        std::fs::write(&canonical, "").unwrap();
++        for _ in 0..3 {
++            assert_eq!(find_thread_path_by_id_str(home.path(), id, None).await.unwrap(), Some(canonical.clone()));
++        }
++    }
++}
++
+ async fn visit_rollout_filenames<T>(
+     root: &Path,
+     excluded_path: Option<&Path>,
