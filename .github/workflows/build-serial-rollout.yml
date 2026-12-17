@@ -1,4 +1,4 @@
-name: Codex serial rollout test and release
+name: Codex 0.170.0 serial rollout from source
 on:
   workflow_dispatch:
 permissions:
@@ -40,6 +40,7 @@ jobs:
           cargo metadata --format-version 1 > /dev/null
           git diff -- Cargo.lock > "$RUNNER_TEMP/cargo-lock.diff"
           echo 'bda27b30c5e77ccd52f01173fcf3c6d26a2d04679fa6e6c356cf99c743450db7  '"$RUNNER_TEMP/cargo-lock.diff" | sha256sum -c -
+          cmp "$RUNNER_TEMP/cargo-lock.diff" ../.build-control/codex-0.170.0-cargo-lock-diagnostic.diff
       - name: Configure V8 for host tests
         uses: ./.github/actions/setup-rusty-v8
         with:
@@ -102,6 +103,7 @@ jobs:
           cargo metadata --format-version 1 > /dev/null
           git diff -- Cargo.lock > "$RUNNER_TEMP/cargo-lock.diff"
           echo 'bda27b30c5e77ccd52f01173fcf3c6d26a2d04679fa6e6c356cf99c743450db7  '"$RUNNER_TEMP/cargo-lock.diff" | sha256sum -c -
+          cmp "$RUNNER_TEMP/cargo-lock.diff" ../.build-control/codex-0.170.0-cargo-lock-diagnostic.diff
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
@@ -142,22 +144,61 @@ jobs:
           export CODEX_BWRAP_SHA256="$(sha256sum target/x86_64-unknown-linux-musl/release/bwrap | cut -d ' ' -f 1)"
           export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
           cargo build --locked --target x86_64-unknown-linux-musl --release --bin codex
-          mkdir -p ../test-artifact
-          cp target/x86_64-unknown-linux-musl/release/codex ../test-artifact/codex
-          strip --strip-debug ../test-artifact/codex
-          cp target/x86_64-unknown-linux-musl/release/bwrap ../test-artifact/bwrap
-          python3 -c 'import hashlib,struct,sys; paths=sys.argv[1:]; read=lambda p: open(p,"rb").read(); a,b=map(read,paths); check=lambda d: d[:6]==b"\x7fELF\x02\x01" and struct.unpack_from("<H",d,18)[0]==62; assert check(a) and check(b), "not x86-64 ELF"; segments=lambda d: [(p[0],p[1],p[3],p[4],p[5],p[6],p[7],hashlib.sha256(d[p[2]:p[2]+p[5]]).hexdigest()) for i in range(struct.unpack_from("<H",d,56)[0]) for p in [struct.unpack_from("<IIQQQQQQ",d,struct.unpack_from("<Q",d,32)[0]+i*struct.unpack_from("<H",d,54)[0])] if p[0]==1]; assert segments(a)==segments(b), "loadable segment mismatch"; print("x86-64 ELF and all PT_LOAD contents verified")' target/x86_64-unknown-linux-musl/release/codex ../test-artifact/codex
-          if readelf -SW ../test-artifact/codex | grep -q '\.debug_'; then echo 'debug section remains' >&2; exit 1; fi
-          file ../test-artifact/codex
-          ls -lh ../test-artifact/codex
-          cd ../test-artifact
+          mkdir -p ../raw-artifact
+          cp target/x86_64-unknown-linux-musl/release/codex ../raw-artifact/codex-unstripped
+          cp target/x86_64-unknown-linux-musl/release/bwrap ../raw-artifact/bwrap
+          cd ../raw-artifact
+          sha256sum codex-unstripped bwrap > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Preserve unstripped binary
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-0.170.0-serial-rollout-unstripped
+          path: raw-artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Strip and verify ELF
+        run: |
+          set -euo pipefail
+          (cd raw-artifact && sha256sum -c SHA256SUMS)
+          mkdir -p test-artifact
+          cp raw-artifact/codex-unstripped test-artifact/codex
+          cp raw-artifact/bwrap test-artifact/bwrap
+          llvm_strip=""
+          for candidate in "/usr/local/lib/android/sdk/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /usr/bin/llvm-strip-18 /usr/bin/llvm-strip-17 /usr/bin/llvm-strip; do
+            if test -x "$candidate"; then llvm_strip="$candidate"; break; fi
+          done
+          test -n "$llvm_strip"
+          "$llvm_strip" --version
+          "$llvm_strip" --strip-debug test-artifact/codex
+          python3 .build-control/scripts/verify-elf.py raw-artifact/codex-unstripped test-artifact/codex
+          test "$(raw-artifact/codex-unstripped --version)" = "$(test-artifact/codex --version)"
+          file test-artifact/codex
+          ls -lh test-artifact/codex
+          cd test-artifact
           sha256sum codex bwrap > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
-      - name: Upload stripped artifact
+      - name: Compress and verify final archive
+        run: |
+          set -euo pipefail
+          mkdir final
+          tar -czf final/codex-0.170.0-serial-rollout.tar.gz -C test-artifact codex bwrap SHA256SUMS
+          gzip -t final/codex-0.170.0-serial-rollout.tar.gz
+          mkdir verify
+          tar -xzf final/codex-0.170.0-serial-rollout.tar.gz -C verify
+          (cd verify && sha256sum -c SHA256SUMS)
+          cd final
+          sha256sum codex-0.170.0-serial-rollout.tar.gz > ARCHIVE-SHA256
+          sha256sum -c ARCHIVE-SHA256
+          cat ARCHIVE-SHA256
+          ls -lh codex-0.170.0-serial-rollout.tar.gz
+      - name: Publish compressed verified artifact
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: codex-0.170.0-serial-rollout-test
-          path: test-artifact/
+          name: codex-0.170.0-serial-rollout-verified
+          path: final/
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0
